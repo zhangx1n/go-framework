@@ -462,6 +462,122 @@ func TestWithQueryConstrainsAndLimitsEachModelsRelatedModels(t *testing.T) {
 	})
 }
 
+func TestWithQueryDistinctLimitDeduplicatesEachParentsRelatedModels(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		b := related(t, conn)
+
+		third := Article{UserID: b.taylor.ID, AuthorEmail: b.taylor.Email, Title: "Third", Votes: 5}
+		guide := Article{UserID: b.abigail.ID, AuthorEmail: b.abigail.Email, Title: "Guide", Votes: 40}
+		tips := Article{UserID: b.abigail.ID, AuthorEmail: b.abigail.Email, Title: "Tips", Votes: 20}
+		for _, a := range []*Article{&third, &guide, &tips} {
+			if err := model.Create(ctx, a); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Each author's top matching articles carry two tags, so joining article_tag
+		// duplicates them before Distinct runs.
+		err := db.Table("article_tag").On(conn).Insert(ctx,
+			db.Values{"article_id": b.second.ID, "tag_id": b.golang.ID},
+			db.Values{"article_id": b.second.ID, "tag_id": b.rust.ID},
+			db.Values{"article_id": third.ID, "tag_id": b.golang.ID},
+			db.Values{"article_id": guide.ID, "tag_id": b.golang.ID},
+			db.Values{"article_id": guide.ID, "tag_id": b.rust.ID},
+			db.Values{"article_id": tips.ID, "tag_id": b.golang.ID},
+			db.Values{"article_id": tips.ID, "tag_id": b.rust.ID},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		tagIDs := []int64{b.golang.ID, b.rust.ID}
+		users, err := model.Query[User]().
+			WithQuery("articles", func(q *model.Builder[Article]) *model.Builder[Article] {
+				return q.
+					Join("article_tag", "article_tag.article_id", "=", "id").
+					WhereIn("article_tag.tag_id", tagIDs).
+					Distinct().
+					OrderByDesc("votes").
+					Limit(2)
+			}).
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		titlesOf := func(articles []Article) []string {
+			out := make([]string, len(articles))
+			for i, a := range articles {
+				out[i] = a.Title
+			}
+			return out
+		}
+		got := map[string][]string{}
+		for _, u := range users {
+			got[u.Name] = titlesOf(u.Articles)
+		}
+		want := map[string][]string{
+			"Taylor":  {"Second", "Hello"},
+			"Abigail": {"Guide", "Tips"},
+			"Nuno":    {},
+		}
+		if diff := cmp.Diff(want, got); diff != "" {
+			t.Errorf("WithQuery Distinct + Limit differs (-want +got):\n%s", diff)
+		}
+
+		paged, err := model.Query[User]().
+			WithQuery("articles", func(q *model.Builder[Article]) *model.Builder[Article] {
+				return q.
+					Join("article_tag", "article_tag.article_id", "=", "id").
+					WhereIn("article_tag.tag_id", tagIDs).
+					Distinct().
+					OrderByDesc("votes").
+					Offset(1).
+					Limit(1)
+			}).
+			OrderBy("id").
+			Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotPaged := map[string][]string{}
+		for _, u := range paged {
+			gotPaged[u.Name] = titlesOf(u.Articles)
+		}
+		wantPaged := map[string][]string{
+			"Taylor":  {"Hello"},
+			"Abigail": {"Tips"},
+			"Nuno":    {},
+		}
+		if diff := cmp.Diff(wantPaged, gotPaged); diff != "" {
+			t.Errorf("WithQuery Distinct + Offset + Limit differs (-want +got):\n%s", diff)
+		}
+
+		direct, err := model.Query[Article]().
+			Join("article_tag", "article_tag.article_id", "=", "id").
+			WhereIn("article_tag.tag_id", tagIDs).
+			Distinct().
+			OrderByDesc("votes").
+			Limit(2).
+			LimitPer("user_id").
+			Get(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gotDirect := map[int64][]string{}
+		for _, a := range direct {
+			gotDirect[a.UserID] = append(gotDirect[a.UserID], a.Title)
+		}
+		wantDirect := map[int64][]string{
+			b.taylor.ID:  {"Second", "Hello"},
+			b.abigail.ID: {"Guide", "Tips"},
+		}
+		if diff := cmp.Diff(wantDirect, gotDirect); diff != "" {
+			t.Errorf("model.Query Distinct + LimitPer differs (-want +got):\n%s", diff)
+		}
+	})
+}
+
 func TestWithCountCountsRelatedModels(t *testing.T) {
 	each(t, func(t *testing.T, conn *db.DB) {
 		ctx := conn.Context(t.Context())
