@@ -246,6 +246,489 @@ func TestLimitPerLimitsEachGroupOfRows(t *testing.T) {
 	})
 }
 
+func TestDistinctLimitPerDeduplicatesBeforeRanking(t *testing.T) {
+	each(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		create(t, conn, "dbtest_post_tags", func(table *db.Blueprint) {
+			table.ID()
+			table.BigInteger("post_id")
+			table.String("tag")
+		})
+
+		taylor, err := db.Table("dbtest_users").On(conn).Where("name", "=", "Taylor").Value[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		abigail := insert(t, conn, "dbtest_users", db.Values{"name": "Abigail", "email": "abigail@laravel.com"})
+
+		hello, err := db.Table("dbtest_posts").On(conn).Where("title", "=", "Hello").Value[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		popular, err := db.Table("dbtest_posts").On(conn).Where("title", "=", "Popular").Value[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		draft, err := db.Table("dbtest_posts").On(conn).Where("title", "=", "Draft").Value[int64](ctx, "id")
+		if err != nil {
+			t.Fatal(err)
+		}
+		archived := insert(t, conn, "dbtest_posts", db.Values{"user_id": taylor, "title": "Archived", "votes": 5})
+		intro := insert(t, conn, "dbtest_posts", db.Values{"user_id": abigail, "title": "Intro", "votes": 30})
+		deep := insert(t, conn, "dbtest_posts", db.Values{"user_id": abigail, "title": "Deep", "votes": 80})
+		notes := insert(t, conn, "dbtest_posts", db.Values{"user_id": abigail, "title": "Notes", "votes": 10})
+
+		err = db.Table("dbtest_post_tags").On(conn).Insert(ctx,
+			db.Values{"post_id": popular, "tag": "go"},
+			db.Values{"post_id": popular, "tag": "orm"},
+			db.Values{"post_id": hello, "tag": "go"},
+			db.Values{"post_id": hello, "tag": "orm"},
+			db.Values{"post_id": draft, "tag": "draft"},
+			db.Values{"post_id": archived, "tag": "go"},
+			db.Values{"post_id": deep, "tag": "go"},
+			db.Values{"post_id": deep, "tag": "orm"},
+			db.Values{"post_id": intro, "tag": "go"},
+			db.Values{"post_id": intro, "tag": "orm"},
+			db.Values{"post_id": notes, "tag": "orm"},
+		)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		byUser := func(posts []Post) map[int64][]string {
+			got := map[int64][]string{}
+			for _, p := range posts {
+				got[p.UserID] = append(got[p.UserID], p.Title)
+			}
+			return got
+		}
+
+		base := db.Table("dbtest_posts").On(conn).
+			Join("dbtest_post_tags", "dbtest_post_tags.post_id", "=", "dbtest_posts.id").
+			WhereIn("dbtest_post_tags.tag", []string{"go", "orm"}).
+			Distinct().
+			OrderByDesc("dbtest_posts.votes").
+			LimitPer("dbtest_posts.user_id")
+
+		topTwo := base.Select("dbtest_posts.*").Limit(2)
+		posts, err := topTwo.Get[Post](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wantTopTwo := map[int64][]string{
+			taylor:  {"Popular", "Hello"},
+			abigail: {"Deep", "Intro"},
+		}
+		if diff := cmp.Diff(wantTopTwo, byUser(posts)); diff != "" {
+			t.Errorf("Distinct + LimitPer with Select(table.*) differs (-want +got):\n%s", diff)
+		}
+
+		// Leaving Select empty defaults to the base table's columns.
+		defaultSelect, err := base.Limit(2).Get[Post](ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if diff := cmp.Diff(wantTopTwo, byUser(defaultSelect)); diff != "" {
+			t.Errorf("Distinct + LimitPer without Select differs (-want +got):\n%s", diff)
+		}
+
+		// Offset and Limit work per group over deduplicated rows.
+		wantAfterFirst := map[int64][]string{
+			taylor:  {"Hello", "Archived"},
+			abigail: {"Intro", "Notes"},
+		}
+		for _, tc := range []struct {
+			name  string
+			query *db.Query
+		}{
+			{"offset and limit", base.Select("dbtest_posts.*").Offset(1).Limit(2)},
+			{"offset only", base.Select("dbtest_posts.*").Offset(1)},
+		} {
+			got, err := tc.query.Get[Post](ctx)
+			if err != nil {
+				t.Fatalf("%s: %v", tc.name, err)
+			}
+			if diff := cmp.Diff(wantAfterFirst, byUser(got)); diff != "" {
+				t.Errorf("%s differs (-want +got):\n%s", tc.name, diff)
+			}
+		}
+
+		if zero, err := base.Select("dbtest_posts.*").Limit(0).Get[Post](ctx); err != nil || len(zero) != 0 {
+			t.Errorf("Limit(0) returned %+v (%v), want empty slice", zero, err)
+		}
+
+		// Pluck, Value, Exists, Count, and Sum operate on the deduplicated top-N rows.
+		for _, col := range []string{"dbtest_posts.title", "title"} {
+			plucked, err := topTwo.Pluck[string](ctx, col)
+			if err != nil {
+				t.Fatalf("Pluck(%q): %v", col, err)
+			}
+			slices.Sort(plucked)
+			if diff := cmp.Diff([]string{"Deep", "Hello", "Intro", "Popular"}, plucked); diff != "" {
+				t.Errorf("Pluck(%q) differs (-want +got):\n%s", col, diff)
+			}
+		}
+		firstTitle, err := topTwo.Value[string](ctx, "dbtest_posts.title")
+		if err != nil || (firstTitle != "Popular" && firstTitle != "Deep") {
+			t.Errorf("Value returned %q (%v), want one of the rank-1 posts (Popular or Deep)", firstTitle, err)
+		}
+		if _, err := base.Select("dbtest_posts.*").Limit(0).Value[string](ctx, "dbtest_posts.title"); !db.IsNotFound(err) {
+			t.Errorf("Value with Limit(0) returned %v, want NotFoundError", err)
+		}
+		if title, err := base.Select("dbtest_posts.*").Value[string](ctx, "dbtest_posts.title"); err != nil || title != "Popular" {
+			t.Errorf("Value without Limit/Offset returned %q (%v), want Popular", title, err)
+		}
+
+		if ok, err := topTwo.Exists(ctx); err != nil || !ok {
+			t.Errorf("Exists returned %v (%v), want true", ok, err)
+		}
+		if ok, err := base.Select("dbtest_posts.*").Limit(0).Exists(ctx); err != nil || ok {
+			t.Errorf("Exists with Limit(0) returned %v (%v), want false", ok, err)
+		}
+		if ok, err := base.Select("dbtest_posts.*").Offset(5).Exists(ctx); err != nil || ok {
+			t.Errorf("Exists past all rows returned %v (%v), want false", ok, err)
+		}
+		if count, err := topTwo.Count(ctx); err != nil || count != 4 {
+			t.Errorf("Count returned %d (%v), want 4", count, err)
+		}
+		if sum, err := topTwo.Sum[int64](ctx, "dbtest_posts.votes"); err != nil || sum != 221 {
+			t.Errorf("Sum(votes) returned %d (%v), want 221", sum, err)
+		}
+		if sum, err := base.Limit(2).Sum[int64](ctx, "dbtest_posts.votes"); err != nil || sum != 221 {
+			t.Errorf("Sum(votes) without explicit Select returned %d (%v), want 221", sum, err)
+		}
+
+		// Explicit columns with aliases resolve both by alias and by source column.
+		type aliasedRow struct {
+			ID     int64
+			Author int64
+			Title  string
+			Score  int64
+		}
+		for _, tc := range []struct {
+			name     string
+			limitPer string
+			orderBy  string
+		}{
+			{"by alias", "author", "score"},
+			{"by source", "dbtest_posts.user_id", "dbtest_posts.votes"},
+		} {
+			rows, err := db.Table("dbtest_posts").On(conn).
+				Join("dbtest_post_tags", "dbtest_post_tags.post_id", "=", "dbtest_posts.id").
+				WhereIn("dbtest_post_tags.tag", []string{"go", "orm"}).
+				Select("dbtest_posts.id", "dbtest_posts.user_id as author", "dbtest_posts.title", "dbtest_posts.votes as score").
+				Distinct().
+				OrderByDesc(tc.orderBy).
+				Limit(2).
+				LimitPer(tc.limitPer).
+				Get[aliasedRow](ctx)
+			if err != nil {
+				t.Fatalf("explicit columns (%s): %v", tc.name, err)
+			}
+			got := map[int64][]string{}
+			for _, r := range rows {
+				got[r.Author] = append(got[r.Author], r.Title)
+			}
+			if diff := cmp.Diff(wantTopTwo, got); diff != "" {
+				t.Errorf("explicit columns (%s) differ (-want +got):\n%s", tc.name, diff)
+			}
+		}
+
+		// Duplicate output column names across joined tables are renamed inside the
+		// derived table and still resolve when qualified.
+		dupTitles, err := db.Table("dbtest_posts").On(conn).
+			Join("dbtest_users", "dbtest_users.id", "=", "dbtest_posts.user_id").
+			Join("dbtest_post_tags", "dbtest_post_tags.post_id", "=", "dbtest_posts.id").
+			WhereIn("dbtest_post_tags.tag", []string{"go", "orm"}).
+			Select("dbtest_posts.id", "dbtest_users.id", "dbtest_posts.title", "dbtest_posts.votes").
+			Distinct().
+			OrderByDesc("dbtest_posts.votes").
+			Limit(2).
+			LimitPer("dbtest_users.id").
+			Pluck[string](ctx, "dbtest_posts.title")
+		if err != nil {
+			t.Fatalf("duplicate output column names: %v", err)
+		}
+		slices.Sort(dupTitles)
+		if diff := cmp.Diff([]string{"Deep", "Hello", "Intro", "Popular"}, dupTitles); diff != "" {
+			t.Errorf("duplicate output column names differ (-want +got):\n%s", diff)
+		}
+
+		// GroupBy, Having, and SelectRaw aliases work with Distinct + LimitPer.
+		grouped, err := db.Table("dbtest_posts").On(conn).
+			Join("dbtest_post_tags", "dbtest_post_tags.post_id", "=", "dbtest_posts.id").
+			WhereIn("dbtest_post_tags.tag", []string{"go", "orm"}).
+			Select("dbtest_posts.id", "dbtest_posts.user_id", "dbtest_posts.title").
+			SelectRaw("count(*) as tag_count").
+			GroupBy("dbtest_posts.id", "dbtest_posts.user_id", "dbtest_posts.title").
+			HavingRaw("count(*) >= ?", 2).
+			Distinct().
+			OrderByDesc("tag_count").
+			OrderByDesc("dbtest_posts.id").
+			Limit(1).
+			LimitPer("dbtest_posts.user_id").
+			Get[Post](ctx)
+		if err != nil {
+			t.Fatalf("GroupBy + Having + SelectRaw: %v", err)
+		}
+		if diff := cmp.Diff(map[int64][]string{taylor: {"Popular"}, abigail: {"Deep"}}, byUser(grouped)); diff != "" {
+			t.Errorf("GroupBy + Having + SelectRaw differs (-want +got):\n%s", diff)
+		}
+
+		// TableSub with Distinct + LimitPer resolves from the subquery alias.
+		type subPost struct {
+			ID     int64
+			UserID int64
+			Title  string
+			Votes  int
+		}
+		sub := db.Table("dbtest_posts").On(conn).
+			Join("dbtest_post_tags", "dbtest_post_tags.post_id", "=", "dbtest_posts.id").
+			WhereIn("dbtest_post_tags.tag", []string{"go", "orm"}).
+			Select("dbtest_posts.id", "dbtest_posts.user_id", "dbtest_posts.title", "dbtest_posts.votes")
+		fromSub, err := db.TableSub(sub, "tagged_posts").On(conn).
+			Distinct().
+			OrderByDesc("votes").
+			Limit(2).
+			LimitPer("user_id").
+			Get[subPost](ctx)
+		if err != nil {
+			t.Fatalf("TableSub: %v", err)
+		}
+		gotSub := map[int64][]string{}
+		for _, p := range fromSub {
+			gotSub[p.UserID] = append(gotSub[p.UserID], p.Title)
+		}
+		if diff := cmp.Diff(wantTopTwo, gotSub); diff != "" {
+			t.Errorf("TableSub differs (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestDistinctLimitPerJSONPaths(t *testing.T) {
+	eachDatabase(t, func(t *testing.T, conn *db.DB) {
+		ctx := conn.Context(t.Context())
+		create(t, conn, "dbtest_json_items", func(table *db.Blueprint) {
+			table.ID()
+			table.Integer("group_id")
+			table.String("name")
+			table.JSONB("meta")
+		})
+		create(t, conn, "dbtest_json_tags", func(table *db.Blueprint) {
+			table.ID()
+			table.BigInteger("item_id")
+			table.String("tag")
+		})
+
+		low := insert(t, conn, "dbtest_json_items", db.Values{"group_id": 1, "name": "low", "meta": `{"score": 3, "tag": "alpha"}`})
+		high := insert(t, conn, "dbtest_json_items", db.Values{"group_id": 1, "name": "high", "meta": `{"score": 12, "tag": "beta"}`})
+		other := insert(t, conn, "dbtest_json_items", db.Values{"group_id": 2, "name": "other", "meta": `{"score": 7, "tag": "gamma"}`})
+		if err := db.Table("dbtest_json_tags").On(conn).Insert(ctx,
+			db.Values{"item_id": high, "tag": "a"},
+			db.Values{"item_id": high, "tag": "b"},
+			db.Values{"item_id": low, "tag": "a"},
+			db.Values{"item_id": low, "tag": "b"},
+			db.Values{"item_id": other, "tag": "a"},
+		); err != nil {
+			t.Fatal(err)
+		}
+
+		// MariaDB keeps JSON as text, so it sorts 12 before 3.
+		if conn.Dialect() != db.MariaDB {
+			got, err := db.Table("dbtest_json_items").On(conn).
+				Join("dbtest_json_tags", "dbtest_json_tags.item_id", "=", "dbtest_json_items.id").
+				Select("dbtest_json_items.*").
+				Distinct().
+				OrderByDesc("dbtest_json_items.meta->score").
+				Limit(1).
+				LimitPer("dbtest_json_items.group_id").
+				Pluck[string](ctx, "dbtest_json_items.name")
+			if err != nil {
+				t.Fatal(err)
+			}
+			slices.Sort(got)
+			if diff := cmp.Diff([]string{"high", "other"}, got); diff != "" {
+				t.Errorf("JSON path order differs (-want +got):\n%s", diff)
+			}
+		}
+
+		// Aliased JSON path resolves without selecting the base JSON column.
+		aliased, err := db.Table("dbtest_json_items").On(conn).
+			Join("dbtest_json_tags", "dbtest_json_tags.item_id", "=", "dbtest_json_items.id").
+			Select("dbtest_json_items.group_id", "dbtest_json_items.name", "dbtest_json_items.meta->tag as tag").
+			Distinct().
+			OrderByDesc("dbtest_json_items.meta->tag").
+			Limit(1).
+			LimitPer("dbtest_json_items.group_id").
+			Pluck[string](ctx, "dbtest_json_items.name")
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(aliased)
+		if diff := cmp.Diff([]string{"high", "other"}, aliased); diff != "" {
+			t.Errorf("aliased JSON path order differs (-want +got):\n%s", diff)
+		}
+
+		// Pluck extracts a JSON path from the deduplicated rows when the base column is selected.
+		tags, err := db.Table("dbtest_json_items").On(conn).
+			Join("dbtest_json_tags", "dbtest_json_tags.item_id", "=", "dbtest_json_items.id").
+			Select("dbtest_json_items.*").
+			Distinct().
+			OrderByDesc("dbtest_json_items.name").
+			Limit(1).
+			LimitPer("dbtest_json_items.group_id").
+			Pluck[string](ctx, "dbtest_json_items.meta->tag")
+		if err != nil {
+			t.Fatal(err)
+		}
+		slices.Sort(tags)
+		if diff := cmp.Diff([]string{"alpha", "gamma"}, tags); diff != "" {
+			t.Errorf("Pluck JSON path differs (-want +got):\n%s", diff)
+		}
+	})
+}
+
+func TestDistinctLimitPerRejectsUnresolvableColumns(t *testing.T) {
+	conn, err := db.Open(db.Config{URL: "sqlite::memory:"}, drivers...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	ctx := conn.Context(t.Context())
+	cases := []struct {
+		name  string
+		query *db.Query
+		want  string
+	}{
+		{
+			name: "partition column not selected",
+			query: db.Table("posts").On(conn).
+				Select("posts.id", "posts.votes").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "doesn't select it",
+		},
+		{
+			name: "order column not selected",
+			query: db.Table("posts").On(conn).
+				Select("posts.id", "posts.user_id").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "doesn't select it",
+		},
+		{
+			name: "raw order expression",
+			query: db.Table("posts").On(conn).
+				Select("posts.*").
+				Distinct().
+				OrderByRaw("votes desc").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "orders by columns only",
+		},
+		{
+			name: "random order",
+			query: db.Table("posts").On(conn).
+				Select("posts.*").
+				Distinct().
+				InRandomOrder().
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "orders by columns only",
+		},
+		{
+			name: "bare star with join",
+			query: db.Table("posts").On(conn).
+				Join("post_tags", "post_tags.post_id", "=", "posts.id").
+				Select("*").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "unambiguously",
+		},
+		{
+			name: "multiple wildcards",
+			query: db.Table("posts").On(conn).
+				Join("users", "users.id", "=", "posts.user_id").
+				Select("posts.*", "users.*").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "unambiguously",
+		},
+		{
+			name: "ambiguous unqualified column across joined tables",
+			query: db.Table("posts").On(conn).
+				Join("users", "users.id", "=", "posts.user_id").
+				Select("posts.id", "users.id", "posts.votes").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("id"),
+			want: "unambiguously",
+		},
+		{
+			name: "wildcard collides with named column",
+			query: db.Table("posts").On(conn).
+				Join("users", "users.id", "=", "posts.user_id").
+				Select("posts.*", "users.id").
+				Distinct().
+				OrderByDesc("posts.votes").
+				Limit(2).
+				LimitPer("posts.id"),
+			want: "unambiguously",
+		},
+		{
+			name: "unaliased json path",
+			query: db.Table("posts").On(conn).
+				Select("posts.user_id", "posts.meta->score").
+				Distinct().
+				OrderByDesc("posts.meta->score").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "JSON path has no alias",
+		},
+		{
+			name: "invalid json path",
+			query: db.Table("posts").On(conn).
+				Select("posts.*").
+				Distinct().
+				OrderByDesc("posts.meta->").
+				Limit(2).
+				LimitPer("posts.user_id"),
+			want: "JSON path",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, _, err := tc.query.ToSQL(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("got error %v, want error containing %q", err, tc.want)
+			}
+		})
+	}
+
+	unselectedPluck := db.Table("posts").On(conn).
+		Select("posts.id", "posts.user_id", "posts.votes").
+		Distinct().
+		OrderByDesc("posts.votes").
+		Limit(2).
+		LimitPer("posts.user_id")
+	if _, err := unselectedPluck.Pluck[string](ctx, "posts.title"); err == nil || !strings.Contains(err.Error(), "doesn't select it") {
+		t.Errorf("Pluck of unselected column returned %v, want not-selected error", err)
+	}
+	if _, err := unselectedPluck.Value[string](ctx, "posts.title"); err == nil || !strings.Contains(err.Error(), "doesn't select it") {
+		t.Errorf("Value of unselected column returned %v, want not-selected error", err)
+	}
+}
+
 type post struct {
 	ID    int64
 	Title string
@@ -1151,6 +1634,150 @@ func TestToSQLWritesEachDialect(t *testing.T) {
 		}
 		_ = conn.Close()
 	}
+}
+
+func TestDistinctLimitPerToSQLWritesEachDialect(t *testing.T) {
+	t.Run("joined table wildcard", func(t *testing.T) {
+		cases := []struct {
+			url  string
+			want string
+		}{
+			{
+				"postgres://postgres@127.0.0.1/app",
+				`select * from (select laravel_distinct.*, row_number() over (partition by "laravel_distinct"."user_id" order by "laravel_distinct"."votes" desc) as laravel_row from (select distinct "p".* from "posts" as "p" inner join "post_tags" as "pt" on "pt"."post_id" = "p"."id" where "pt"."tag" in ($1, $2)) as laravel_distinct) as laravel_table where laravel_row > 1 and laravel_row <= 3 order by laravel_row`,
+			},
+			{
+				"mysql://root@127.0.0.1/app",
+				"select * from (select laravel_distinct.*, row_number() over (partition by `laravel_distinct`.`user_id` order by `laravel_distinct`.`votes` desc) as laravel_row from (select distinct `p`.* from `posts` as `p` inner join `post_tags` as `pt` on `pt`.`post_id` = `p`.`id` where `pt`.`tag` in (?, ?)) as laravel_distinct) as laravel_table where laravel_row > 1 and laravel_row <= 3 order by laravel_row",
+			},
+			{
+				"mariadb://root@127.0.0.1/app",
+				"select * from (select laravel_distinct.*, row_number() over (partition by `laravel_distinct`.`user_id` order by `laravel_distinct`.`votes` desc) as laravel_row from (select distinct `p`.* from `posts` as `p` inner join `post_tags` as `pt` on `pt`.`post_id` = `p`.`id` where `pt`.`tag` in (?, ?)) as laravel_distinct) as laravel_table where laravel_row > 1 and laravel_row <= 3 order by laravel_row",
+			},
+			{
+				"sqlite::memory:",
+				`select * from (select laravel_distinct.*, row_number() over (partition by "laravel_distinct"."user_id" order by "laravel_distinct"."votes" desc) as laravel_row from (select distinct "p".* from "posts" as "p" inner join "post_tags" as "pt" on "pt"."post_id" = "p"."id" where "pt"."tag" in (?, ?)) as laravel_distinct) as laravel_table where laravel_row > 1 and laravel_row <= 3 order by laravel_row`,
+			},
+		}
+
+		for _, c := range cases {
+			conn, err := db.Open(db.Config{URL: c.url}, drivers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sql, args, err := db.Table("posts as p").On(conn).
+				Join("post_tags as pt", "pt.post_id", "=", "p.id").
+				WhereIn("pt.tag", []string{"go", "orm"}).
+				Select("p.*").
+				Distinct().
+				OrderByDesc("p.votes").
+				Offset(1).
+				Limit(2).
+				LimitPer("p.user_id").
+				ToSQL(t.Context())
+			if err != nil {
+				t.Fatalf("%s: %v", conn.Dialect(), err)
+			}
+			if sql != c.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", conn.Dialect(), sql, c.want)
+			}
+			if diff := cmp.Diff([]any{"go", "orm"}, args); diff != "" {
+				t.Errorf("%s args differ (-want +got):\n%s", conn.Dialect(), diff)
+			}
+			_ = conn.Close()
+		}
+	})
+
+	t.Run("duplicate column names", func(t *testing.T) {
+		cases := []struct {
+			url  string
+			want string
+		}{
+			{
+				"postgres://postgres@127.0.0.1/app",
+				`select "id", "laravel_column_1" as "id", "votes" from (select laravel_distinct.*, row_number() over (partition by "laravel_distinct"."laravel_column_1" order by "laravel_distinct"."votes" desc) as laravel_row from (select distinct "p"."id", "u"."id" as "laravel_column_1", "p"."votes" from "posts" as "p" inner join "users" as "u" on "u"."id" = "p"."user_id") as laravel_distinct) as laravel_table where laravel_row <= 2 order by laravel_row`,
+			},
+			{
+				"mysql://root@127.0.0.1/app",
+				"select `id`, `laravel_column_1` as `id`, `votes` from (select laravel_distinct.*, row_number() over (partition by `laravel_distinct`.`laravel_column_1` order by `laravel_distinct`.`votes` desc) as laravel_row from (select distinct `p`.`id`, `u`.`id` as `laravel_column_1`, `p`.`votes` from `posts` as `p` inner join `users` as `u` on `u`.`id` = `p`.`user_id`) as laravel_distinct) as laravel_table where laravel_row <= 2 order by laravel_row",
+			},
+			{
+				"mariadb://root@127.0.0.1/app",
+				"select `id`, `laravel_column_1` as `id`, `votes` from (select laravel_distinct.*, row_number() over (partition by `laravel_distinct`.`laravel_column_1` order by `laravel_distinct`.`votes` desc) as laravel_row from (select distinct `p`.`id`, `u`.`id` as `laravel_column_1`, `p`.`votes` from `posts` as `p` inner join `users` as `u` on `u`.`id` = `p`.`user_id`) as laravel_distinct) as laravel_table where laravel_row <= 2 order by laravel_row",
+			},
+			{
+				"sqlite::memory:",
+				`select "id", "laravel_column_1" as "id", "votes" from (select laravel_distinct.*, row_number() over (partition by "laravel_distinct"."laravel_column_1" order by "laravel_distinct"."votes" desc) as laravel_row from (select distinct "p"."id", "u"."id" as "laravel_column_1", "p"."votes" from "posts" as "p" inner join "users" as "u" on "u"."id" = "p"."user_id") as laravel_distinct) as laravel_table where laravel_row <= 2 order by laravel_row`,
+			},
+		}
+
+		for _, c := range cases {
+			conn, err := db.Open(db.Config{URL: c.url}, drivers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sql, _, err := db.Table("posts as p").On(conn).
+				Join("users as u", "u.id", "=", "p.user_id").
+				Select("p.id", "u.id", "p.votes").
+				Distinct().
+				OrderByDesc("p.votes").
+				Limit(2).
+				LimitPer("u.id").
+				ToSQL(t.Context())
+			if err != nil {
+				t.Fatalf("%s: %v", conn.Dialect(), err)
+			}
+			if sql != c.want {
+				t.Errorf("%s:\ngot  %s\nwant %s", conn.Dialect(), sql, c.want)
+			}
+			_ = conn.Close()
+		}
+	})
+
+	t.Run("json path order", func(t *testing.T) {
+		cases := []struct {
+			url  string
+			want string
+		}{
+			{
+				"postgres://postgres@127.0.0.1/app",
+				`order by ("laravel_distinct"."meta"::jsonb->'score') desc`,
+			},
+			{
+				"mysql://root@127.0.0.1/app",
+				"order by json_extract(`laravel_distinct`.`meta`, '$.\"score\"') desc",
+			},
+			{
+				"mariadb://root@127.0.0.1/app",
+				"order by (case when json_type(json_extract(`laravel_distinct`.`meta`, '$.\"score\"')) = json_type('null') then null else json_unquote(json_extract(`laravel_distinct`.`meta`, '$.\"score\"')) end) desc",
+			},
+			{
+				"sqlite::memory:",
+				`order by json_extract("laravel_distinct"."meta", '$."score"') desc`,
+			},
+		}
+
+		for _, c := range cases {
+			conn, err := db.Open(db.Config{URL: c.url}, drivers...)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sql, _, err := db.Table("posts as p").On(conn).
+				Select("p.*").
+				Distinct().
+				OrderByDesc("p.meta->score").
+				Limit(1).
+				LimitPer("p.user_id").
+				ToSQL(t.Context())
+			if err != nil {
+				t.Fatalf("%s: %v", conn.Dialect(), err)
+			}
+			if !strings.Contains(sql, c.want) {
+				t.Errorf("%s:\ngot  %s\nwant substring %s", conn.Dialect(), sql, c.want)
+			}
+			_ = conn.Close()
+		}
+	})
 }
 
 func TestOpenNamesTheMissingDriver(t *testing.T) {

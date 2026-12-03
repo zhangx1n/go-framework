@@ -241,9 +241,24 @@ func (q *Query) compileBody(conn *DB) (string, []any, error) {
 	return sb.String(), args, nil
 }
 
+// distinctLimitPer reports whether q combines Distinct with an active
+// LimitPer (one that has a limit or offset) and no union.
+func (q *Query) distinctLimitPer() bool {
+	return q.distinct && q.limitPer != "" && (q.limit != nil || q.offset > 0) && len(q.unions) == 0
+}
+
 // compileLimitPer numbers each group's rows in the query's order, and keeps
 // the rows whose numbers fall in the limit and offset.
 func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
+	if q.distinct {
+		middle, rowFilter, outer, args, err := q.compileDistinctLimitPer(conn, "")
+		if err != nil {
+			return "", nil, err
+		}
+
+		return "select " + strings.Join(outer, ", ") + " from (" + middle + ") as laravel_table where " + rowFilter + " order by laravel_row", args, nil
+	}
+
 	d := conn.dialect
 	partition, err := d.column(q.limitPer)
 	if err != nil {
@@ -280,6 +295,75 @@ func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
 	inner.columns = append(inner.columns, unnamed(fixed("row_number() over ("+over+") as laravel_row", orderArgs...)))
 	sql, args, err := inner.compileSelect(conn)
 
+	return "select " + strings.Join(outer, ", ") + " from (" + sql + ") as laravel_table where " + q.limitPerRows() + " order by laravel_row", args, err
+}
+
+// compileDistinctLimitPer deduplicates the query's rows in an inner derived
+// table before numbering each partition, so joined duplicates don't consume
+// per-group limit slots. When pluck is non-empty, outer projects only that
+// resolved column from laravel_table.
+func (q *Query) compileDistinctLimitPer(conn *DB, pluck string) (middle, rowFilter string, outer []string, args []any, err error) {
+	if q.err != nil {
+		return "", "", nil, nil, q.err
+	}
+
+	d := conn.dialect
+	orig := q.columns
+	if len(orig) == 0 {
+		orig = []selected{named(q.alias() + ".*")}
+	}
+
+	distinct := q.clone()
+	distinct.limitPer, distinct.limit, distinct.offset, distinct.orders, distinct.lock, distinct.wait = "", nil, 0, nil, "", ""
+	distinct.columns = unique(slices.Clone(orig))
+
+	partition, err := q.distinctColumnSQL(d, "laravel_distinct", orig, distinct.columns, q.limitPer, false)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+
+	orderParts := make([]string, len(q.orders))
+	for i, o := range q.orders {
+		if o.column == "" {
+			raw, _ := o.sql(conn)
+			return "", "", nil, nil, fmt.Errorf("db: Distinct with LimitPer orders by columns only, but the query orders by %s", raw.SQL)
+		}
+		ordered := !(strings.Contains(o.column, "->") && slices.Contains(q.groups, o.column))
+		colSQL, err := q.distinctColumnSQL(d, "laravel_distinct", orig, distinct.columns, o.column, ordered)
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+		orderParts[i] = colSQL + directionSQL(o.desc)
+	}
+
+	if pluck != "" {
+		pluckSQL, err := q.distinctColumnSQL(d, "laravel_table", orig, distinct.columns, pluck, false)
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+		outer = []string{pluckSQL}
+	} else {
+		outer, err = distinctOuter(conn, orig, distinct.columns, q.keys)
+		if err != nil {
+			return "", "", nil, nil, err
+		}
+	}
+
+	distinctSQL, distinctArgs, err := distinct.compileBody(conn)
+	if err != nil {
+		return "", "", nil, nil, err
+	}
+
+	over := "partition by " + partition
+	if len(orderParts) > 0 {
+		over += " order by " + strings.Join(orderParts, ", ")
+	}
+	middle = "select laravel_distinct.*, row_number() over (" + over + ") as laravel_row from (" + distinctSQL + ") as laravel_distinct"
+
+	return middle, q.limitPerRows(), outer, distinctArgs, nil
+}
+
+func (q *Query) limitPerRows() string {
 	var rows []string
 	if q.offset > 0 {
 		rows = append(rows, fmt.Sprintf("laravel_row > %d", q.offset))
@@ -288,7 +372,40 @@ func (q *Query) compileLimitPer(conn *DB) (string, []any, error) {
 		rows = append(rows, fmt.Sprintf("laravel_row <= %d", q.offset+*q.limit))
 	}
 
-	return "select " + strings.Join(outer, ", ") + " from (" + sql + ") as laravel_table where " + strings.Join(rows, " and ") + " order by laravel_row", args, err
+	return strings.Join(rows, " and ")
+}
+
+func distinctOuter(conn *DB, orig, distinctCols []selected, keys *pageKeys) ([]string, error) {
+	d := conn.dialect
+	names := make([]string, 0, len(orig))
+	for i, item := range orig {
+		if origOut := item.output(); origOut != "" {
+			curOut := distinctCols[i].output()
+			if curOut != origOut {
+				names = append(names, d.quotePart(curOut)+" as "+d.quotePart(origOut))
+			} else {
+				names = append(names, d.quotePart(curOut))
+			}
+			continue
+		}
+
+		expr, err := distinctCols[i].sql(conn)
+		if err != nil {
+			return nil, err
+		}
+		extracted := outerNames([]Expr{expr})
+		if len(extracted) == 0 {
+			return []string{"*"}, nil
+		}
+		names = append(names, extracted[0])
+	}
+	if keys != nil {
+		for i := range keys.columns {
+			names = append(names, d.Quote(keyName(i)))
+		}
+	}
+
+	return names, nil
 }
 
 // outerNames returns the names of columns in the rows of a subquery that
@@ -516,6 +633,21 @@ func (q *Query) SoleInto(ctx context.Context, dst any) error {
 //
 //	email, err := db.Table("users").Where("name", "=", "Taylor").Value[string](ctx, "email")
 func (q *Query) Value[V any](ctx context.Context, column string) (V, error) {
+	if q.distinctLimitPer() {
+		var value V
+		rows, err := q.distinctLimitPerRows(ctx, column, true)
+		if err != nil {
+			return value, err
+		}
+
+		return value, scanOne(rows, &value, source{table: q.table})
+	}
+	if q.distinct && q.limitPer != "" && len(q.unions) == 0 {
+		c := q.clone()
+		c.limitPer = ""
+		return c.only(column).First[V](ctx)
+	}
+
 	return q.only(column).First[V](ctx)
 }
 
@@ -524,7 +656,31 @@ func (q *Query) Value[V any](ctx context.Context, column string) (V, error) {
 //
 //	titles, err := db.Table("posts").OrderBy("title").Pluck[string](ctx, "title")
 func (q *Query) Pluck[V any](ctx context.Context, column string) ([]V, error) {
+	if q.distinctLimitPer() {
+		values := []V{}
+		rows, err := q.distinctLimitPerRows(ctx, column, false)
+		if err != nil {
+			return values, err
+		}
+
+		return values, scanAll(rows, &values, source{table: q.table})
+	}
+
 	return q.only(column).Get[V](ctx)
+}
+
+func (q *Query) distinctLimitPerRows(ctx context.Context, column string, one bool) (*rows, error) {
+	conn := q.conn(ctx)
+	middle, rowFilter, outer, args, err := q.compileDistinctLimitPer(conn, column)
+	if err != nil {
+		return nil, err
+	}
+	sql := "select " + strings.Join(outer, ", ") + " from (" + middle + ") as laravel_table where " + rowFilter + " order by laravel_row"
+	if one {
+		sql += " limit 1"
+	}
+
+	return conn.rows(ctx, statementHold, conn.rebind(sql), args...)
 }
 
 // only returns the query that reads column of q's rows. Each query of a
@@ -572,11 +728,19 @@ func (q *Query) Exists(ctx context.Context) (bool, error) {
 	var sql string
 	var args []any
 	var err error
-	if len(q.unions) > 0 {
+	switch {
+	case len(q.unions) > 0:
 		sql, args, err = q.compileSelect(conn)
 		sql = "select 1 from (" + sql + ") as laravel_union limit 1"
-	} else {
+	case q.distinctLimitPer():
+		var middle, rowFilter string
+		middle, rowFilter, _, args, err = q.compileDistinctLimitPer(conn, "")
+		sql = "select 1 from (" + middle + ") as laravel_table where " + rowFilter + " limit 1"
+	default:
 		c := q.clone()
+		if c.limit == nil && c.offset == 0 {
+			c.limitPer = ""
+		}
 		c.columns, c.orders, c.keys = []selected{unnamed(fixed("1"))}, nil, nil
 		sql, args, err = c.Limit(1).compileSelect(conn)
 	}
@@ -726,10 +890,15 @@ func (c *Query) derivedAggregate(ctx context.Context, conn *DB, format, column s
 		return format, nil
 	}
 
-	covered, wildcard := c.covers(column), len(c.columns) == 0 || slices.ContainsFunc(c.columns, selected.wildcard)
+	if c.distinctLimitPer() && len(c.columns) == 0 {
+		c.columns = []selected{named(c.alias() + ".*")}
+	}
+
+	covered := c.covers(column)
 	if err := c.expandWildcards(ctx, conn); err != nil {
 		return "", err
 	}
+	wildcard := len(c.columns) == 0 || slices.ContainsFunc(c.columns, selected.wildcard)
 	c.columns = unique(c.columns)
 	if column == "" {
 		return format, nil

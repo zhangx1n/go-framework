@@ -2,6 +2,8 @@ package db
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 )
@@ -230,4 +232,197 @@ func (q *Query) expandWildcards(ctx context.Context, conn *DB) error {
 	q.columns = expanded
 
 	return nil
+}
+
+var (
+	errDistinctNotFound      = errors.New("not selected")
+	errDistinctAmbiguous     = errors.New("ambiguous")
+	errDistinctUnaliasedJSON = errors.New("unaliased json")
+)
+
+// distinctColumnSQL returns the SQL expression reading column from table
+// (such as laravel_distinct or laravel_table), whose columns come from orig
+// deduplicated with unique into columns. When ordered is true, a JSON path
+// prefers its base column so PostgreSQL and MySQL sort by the JSON value.
+func (q *Query) distinctColumnSQL(d Dialect, table string, orig, columns []selected, column string, ordered bool) (string, error) {
+	if strings.Contains(column, "->") {
+		if _, err := parseColumn(column); err != nil {
+			return "", err
+		}
+	}
+	out, path, err := q.distinctColumn(orig, columns, column, ordered)
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return d.quotePart(table) + "." + d.quotePart(out), nil
+	}
+	target := table + "." + out + "->" + path
+	if ordered {
+		return d.ordered(target)
+	}
+
+	return d.column(target)
+}
+
+func (q *Query) distinctColumn(orig, columns []selected, column string, preferBase bool) (out, path string, err error) {
+	column = strings.TrimSpace(column)
+	base, path, hasJSON := strings.Cut(column, "->")
+	if !hasJSON {
+		out, err := q.resolveDistinct(orig, columns, column)
+		return out, "", distinctColumnError(column, err)
+	}
+
+	base = strings.TrimSpace(base)
+	if preferBase {
+		out, err := q.resolveDistinct(orig, columns, base)
+		if err == nil {
+			return out, path, nil
+		}
+		if !errors.Is(err, errDistinctNotFound) {
+			return "", "", distinctColumnError(column, err)
+		}
+		exact, exactErr := q.resolveDistinctExplicit(orig, columns, column)
+		if exactErr == nil {
+			return exact, "", nil
+		}
+		return "", "", distinctColumnError(column, exactErr)
+	}
+
+	exact, exactErr := q.resolveDistinctExplicit(orig, columns, column)
+	if exactErr == nil {
+		return exact, "", nil
+	}
+	if errors.Is(exactErr, errDistinctAmbiguous) {
+		return "", "", distinctColumnError(column, exactErr)
+	}
+	out, err = q.resolveDistinct(orig, columns, base)
+	if err == nil {
+		return out, path, nil
+	}
+	if errors.Is(err, errDistinctNotFound) && errors.Is(exactErr, errDistinctUnaliasedJSON) {
+		return "", "", distinctColumnError(column, exactErr)
+	}
+
+	return "", "", distinctColumnError(column, err)
+}
+
+func distinctColumnError(column string, err error) error {
+	switch {
+	case err == nil:
+		return nil
+	case errors.Is(err, errDistinctAmbiguous):
+		return fmt.Errorf("db: Distinct with LimitPer can't resolve %s unambiguously from the query's distinct rows: select the needed columns explicitly or alias them", column)
+	case errors.Is(err, errDistinctUnaliasedJSON):
+		return fmt.Errorf("db: Distinct with LimitPer reads %s from the query's distinct rows, but the JSON path has no alias: select it with an alias", column)
+	default:
+		return fmt.Errorf("db: Distinct with LimitPer reads %s from the query's distinct rows, but the query doesn't select it: select it", column)
+	}
+}
+
+func (q *Query) resolveDistinct(orig, columns []selected, column string) (string, error) {
+	out, err := q.resolveDistinctExplicit(orig, columns, column)
+	if err == nil || !errors.Is(err, errDistinctNotFound) {
+		return out, err
+	}
+
+	targetTable := qualifier(column)
+	targetCol := withoutTable(column)
+
+	var wildcard string
+	wildcards := 0
+	wildcardCovered := false
+	for _, item := range orig {
+		if !item.wildcard() {
+			continue
+		}
+		wildcard = item.name
+		wildcards++
+		if item.name == "*" || targetTable == "" || strings.TrimSuffix(item.name, ".*") == targetTable {
+			wildcardCovered = true
+		}
+	}
+	if wildcardCovered {
+		if wildcards > 1 || (wildcard == "*" && len(q.joins) > 0) {
+			return "", errDistinctAmbiguous
+		}
+		if wildcard != "*" || targetTable == "" || targetTable == q.alias() {
+			if hasNamedOutput(orig, targetCol) {
+				return "", errDistinctAmbiguous
+			}
+			return targetCol, nil
+		}
+	}
+
+	if q.unnamedItems() && targetTable == "" {
+		if hasNamedOutput(orig, targetCol) {
+			return "", errDistinctAmbiguous
+		}
+		return targetCol, nil
+	}
+
+	return "", errDistinctNotFound
+}
+
+func (q *Query) resolveDistinctExplicit(orig, columns []selected, column string) (string, error) {
+	targetTable := qualifier(column)
+	singleTable := len(q.joins) == 0
+	matched := -1
+	matchedSource := ""
+	unaliasedJSON := false
+
+	for i, item := range orig {
+		if item.name == "" || item.wildcard() {
+			continue
+		}
+		source := strings.TrimSpace(item.source())
+		out := item.output()
+		switch {
+		case source == column:
+		case targetTable == "" && out != "" && strings.EqualFold(out, column):
+		case singleTable && targetTable == "" && source == q.alias()+"."+column:
+		case singleTable && targetTable == q.alias() && qualifier(source) == "" && source == withoutTable(column):
+		default:
+			continue
+		}
+
+		canon := q.canonicalSource(source)
+		if matchedSource == "" {
+			matchedSource = canon
+		} else if canon != matchedSource {
+			return "", errDistinctAmbiguous
+		}
+		if columns[i].output() == "" {
+			unaliasedJSON = true
+		} else if matched < 0 {
+			matched = i
+		}
+	}
+
+	if matched >= 0 {
+		return columns[matched].output(), nil
+	}
+	if unaliasedJSON {
+		return "", errDistinctUnaliasedJSON
+	}
+
+	return "", errDistinctNotFound
+}
+
+func (q *Query) canonicalSource(source string) string {
+	if len(q.joins) == 0 && qualifier(source) == "" {
+		return q.alias() + "." + source
+	}
+
+	return source
+}
+
+func hasNamedOutput(columns []selected, name string) bool {
+	for _, item := range columns {
+		if out := item.output(); out != "" && strings.EqualFold(out, name) {
+			return true
+		}
+	}
+
+	return false
 }
